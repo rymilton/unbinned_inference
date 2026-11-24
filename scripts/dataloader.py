@@ -21,7 +21,14 @@ class Dataset:
         preprocess=True,
         param_names=None,
         file_params=None,
+        split=None,
+        test_frac=0.2,
     ):
+        # split="train": first (1 - test_frac) of each file. split="test": last
+        # test_frac. split=None: whole file.
+        assert split in (None, "train", "test")
+        self.split = split
+        self.test_frac = test_frac
         self.rank = rank
         self.size = size
         self.base_path = base_path
@@ -128,6 +135,16 @@ class Dataset:
             with h5.File(os.path.join(self.base_path, f), "r") as hf:
                 file_total = hf["gen_event_features"].shape[0]
 
+            # Restrict to this split's slice of the file before any chunking.
+            split_start = 0
+            if self.split is not None:
+                n_train = int(file_total * (1.0 - self.test_frac))
+                if self.split == "train":
+                    file_total = n_train
+                else:
+                    split_start = n_train
+                    file_total -= n_train
+
             n_copies = path_counts[f]
             copy_index = copies_seen[f]
             copies_seen[f] += 1
@@ -145,14 +162,18 @@ class Dataset:
                     "[WARNING] {} is split into {} disjoint copies; capping to {} events "
                     "per copy (requested {})".format(f, n_copies, available, requested_nmax)
                 )
-            chunk_offset = copy_index * available
+            chunk_offset = split_start + copy_index * available
+            # Drop the remainder so every rank gets exactly the same number of events.
+            # Unequal shards give ranks different steps_per_epoch, and Horovod then
+            # deadlocks at the end of the epoch waiting for the rank with fewer steps.
+            file_nmax = (file_nmax // self.size) * self.size
             self.nmax += file_nmax
 
             print("Num events total: ", file_nmax)
 
-            per_rank = (file_nmax + self.size - 1) // self.size  # ceiling division
+            per_rank = file_nmax // self.size
             start = chunk_offset + self.rank * per_rank
-            end = min(start + per_rank, chunk_offset + file_nmax)
+            end = start + per_rank
 
             # Sum of weighted events for collisions passing the gen cuts
 
