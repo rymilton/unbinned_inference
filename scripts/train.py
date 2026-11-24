@@ -102,6 +102,7 @@ if __name__ == "__main__":
         nmax=flags.nmax,
         param_names=surrogate.param_names,
         file_params=data_params,
+        split="train",
     )
 
     reference = Dataset(
@@ -113,6 +114,7 @@ if __name__ == "__main__":
         norm = data.nmax,
         param_names=surrogate.param_names,
         file_params=reference_params,
+        split="train",
     )
 
     K.clear_session()
