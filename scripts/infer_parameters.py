@@ -12,6 +12,10 @@ so for an observed sample {x_i} with weights w_i,
 This script minimizes that negative log-likelihood over theta with Adam and
 prints the best-fit parameters.
 
+theta only enters the small head of the network, not the body that reads the
+particles. So the body runs once per event and every likelihood evaluation
+reruns only the head on its cached output.
+
 Usage:
     # Fit one sample
     python infer_parameters.py --data_file pythia_H1_alphaS0.1500_eplus_1Mevents_prep.h5 \
@@ -47,6 +51,7 @@ import utils
 
 import tensorflow as tf
 import horovod.tensorflow.keras as hvd
+import horovod.tensorflow as hvd_tf  # for allgather_object, which the keras module lacks
 from surrogate_model import SurrogateModel
 
 import mplhep as hep
@@ -63,13 +68,12 @@ START_TIME = time.time()
 
 
 def log(message):
-    """Print on rank 0 only, prefixed with elapsed wall time."""
-    if hvd.rank() == 0:
-        print(f"[{time.time() - START_TIME:7.1f}s] {message}", flush=True)
+    """Print with the rank and elapsed wall time; each rank fits different samples."""
+    print(f"[rank {hvd.rank()}] [{time.time() - START_TIME:7.1f}s] {message}", flush=True)
 
 
 def load_model(flags):
-    """Rebuild the Classifier, restore the checkpoint, and return the EMA model."""
+    """Rebuild the Classifier, restore the checkpoint, and load the EMA weights into it."""
     surrogate = SurrogateModel(
         version="inference",
         config_file=flags.training_config,
@@ -80,8 +84,24 @@ def load_model(flags):
     checkpoint = os.path.join(flags.weights_directory, surrogate.opt["MODEL_NAME"], "checkpoint")
     surrogate.model.load_weights(checkpoint).expect_partial()
     log(f"Loaded weights from {checkpoint}")
-    # Reweighting/inference uses the EMA copy, not the raw trained model.
-    return surrogate.model_ema
+    # Inference uses the EMA weights. body/head share their layers with .classifier,
+    # so copying the EMA weights into .classifier updates them too.
+    model = surrogate.model
+    model.classifier.set_weights(surrogate.model_ema.get_weights())
+    return model
+
+
+@tf.function
+def batch_body(model, part_b, mask_b):
+    return model.body([part_b, mask_b], training=False)
+
+
+def encode(model, part, mask, batch_size):
+    """Run the body once over all events; its output does not depend on theta."""
+    return np.concatenate([
+        batch_body(model, part[s:s + batch_size], mask[s:s + batch_size]).numpy()
+        for s in range(0, len(part), batch_size)
+    ])
 
 
 def insert_theta(evt_b, theta):
@@ -95,55 +115,62 @@ def insert_theta(evt_b, theta):
     return tf.concat([evt_b[:, :-n_par], theta_b], axis=1)
 
 
+def head_logits(model, enc_b, evt_b, theta):
+    """Logits from the head alone, given cached body output and trial theta."""
+    return tf.nest.flatten(model.head([enc_b, insert_theta(evt_b, theta)], training=False))[0][:, 0]
+
+
 @tf.function
-def batch_nll_and_gradient(model, part_b, evt_b, mask_b, w_b, theta):
+def batch_nll_and_gradient(model, enc_b, evt_b, w_b, theta):
     """-sum_i w_i * s(x_i, theta) over one batch, and its gradient wrt theta."""
     with tf.GradientTape() as tape:
-        logits = model([part_b, insert_theta(evt_b, theta), mask_b], training=False)[0][:, 0]
-        nll = -tf.reduce_sum(w_b * logits)
+        tape.watch(theta)
+        nll = -tf.reduce_sum(w_b * head_logits(model, enc_b, evt_b, theta))
     return nll, tape.gradient(nll, theta)
 
 
-def nll_and_gradient(model, part, evt, mask, weights, theta, batch_size):
+def nll_and_gradient(model, enc, evt, weights, theta, batch_size):
     """The NLL over the whole sample and its gradient, summed batch by batch."""
+    theta = tf.constant(theta, dtype=tf.float32)
     total = 0.0
-    grad = tf.zeros_like(theta)
-    for start in range(0, len(part), batch_size):
+    grad = np.zeros(theta.shape[0])
+    for start in range(0, len(enc), batch_size):
         s = slice(start, start + batch_size)
-        nll_b, grad_b = batch_nll_and_gradient(model, part[s], evt[s], mask[s], weights[s], theta)
-        total += nll_b
-        grad += grad_b
+        nll_b, grad_b = batch_nll_and_gradient(model, enc[s], evt[s], weights[s], theta)
+        total += nll_b.numpy()
+        grad += grad_b.numpy()
     return total, grad
 
 
 @tf.function
-def batch_hessian(model, part_b, evt_b, mask_b, w_b, theta):
+def batch_hessian(model, enc_b, evt_b, w_b, theta):
     """Second derivative of the batch NLL wrt theta, shape (n_par, n_par)."""
     with tf.GradientTape() as outer:
+        outer.watch(theta)
         with tf.GradientTape() as inner:
-            logits = model([part_b, insert_theta(evt_b, theta), mask_b], training=False)[0][:, 0]
-            nll = -tf.reduce_sum(w_b * logits)
+            inner.watch(theta)
+            nll = -tf.reduce_sum(w_b * head_logits(model, enc_b, evt_b, theta))
         grad = inner.gradient(nll, theta)
     return outer.jacobian(grad, theta)
 
 
-def uncertainties(model, part, evt, mask, weights, theta, batch_size):
+def uncertainties(model, enc, evt, weights, theta, batch_size):
     """Covariance = inverse Hessian of the NLL at the best fit; returns (sigma, cov)."""
-    theta = tf.Variable(theta, dtype=tf.float32)
+    theta = tf.constant(theta, dtype=tf.float32)
     hessian = np.zeros((theta.shape[0], theta.shape[0]))
-    for start in range(0, len(part), batch_size):
+    for start in range(0, len(enc), batch_size):
         s = slice(start, start + batch_size)
-        hessian += batch_hessian(model, part[s], evt[s], mask[s], weights[s], theta).numpy()
+        hessian += batch_hessian(model, enc[s], evt[s], weights[s], theta).numpy()
     cov = np.linalg.inv(hessian)
     return np.sqrt(np.diag(cov)), cov
 
 
 @tf.function
-def batch_logits(model, part_b, evt_b, mask_b, theta):
-    return model([part_b, insert_theta(evt_b, theta), mask_b], training=False)[0][:, 0]
+def batch_logits(model, enc_b, evt_b, theta):
+    return head_logits(model, enc_b, evt_b, theta)
 
 
-def log_normalization(model, part, evt, mask, weights, theta, batch_size):
+def log_normalization(model, enc, evt, weights, theta, batch_size):
     """log Z(theta): log of the weighted mean of exp(s) over reference events.
 
     A perfect classifier gives Z = 1 (log Z = 0) at every theta. If log Z
@@ -151,9 +178,9 @@ def log_normalization(model, part, evt, mask, weights, theta, batch_size):
     higher, by roughly W * (d log Z / d theta) / curvature.
     """
     total = 0.0
-    for start in range(0, len(part), batch_size):
+    for start in range(0, len(enc), batch_size):
         s = slice(start, start + batch_size)
-        logits = batch_logits(model, part[s], evt[s], mask[s], theta).numpy().astype(np.float64)
+        logits = batch_logits(model, enc[s], evt[s], theta).numpy().astype(np.float64)
         total += np.sum(weights[s] * np.exp(logits))
     return np.log(total / np.sum(weights))
 
@@ -171,6 +198,7 @@ def norm_check(model, manifest, param_names, reference_values, flags):
         file_params=[entry["parameters"]],  # placeholder columns, overwritten by theta
     )
     part, evt, mask = data.gen
+    enc = encode(model, part, mask, flags.batch_size)
     log(f"Normalization check on {entry['path']} ({len(part)} events)")
 
     training_points = closure_entries(manifest, param_names)
@@ -184,7 +212,7 @@ def norm_check(model, manifest, param_names, reference_values, flags):
             theta = [reference_values.get(p, 1.0) for p in param_names]
             theta[i] = value
             log_z.append(log_normalization(
-                model, part, evt, mask, data.weight, tf.constant(theta, dtype=tf.float32), flags.batch_size))
+                model, enc, evt, data.weight, tf.constant(theta, dtype=tf.float32), flags.batch_size))
             log(f"{name} = {value:.4f}  log Z = {log_z[-1]:+.6f}")
         log_z = np.array(log_z)
 
@@ -218,7 +246,7 @@ def norm_check(model, manifest, param_names, reference_values, flags):
     log(f"Saved: {results_path}")
 
 
-def fit(model, part, evt, mask, weights, initial, flags, verbose=True):
+def fit(model, enc, evt, weights, initial, flags, verbose=True):
     """Minimize the NLL with Adam from `initial`. Returns (theta, last gradient)."""
     theta = tf.Variable(initial, dtype=tf.float32)
     # Decaying the learning rate to 0 lets Adam settle at the minimum instead
@@ -230,20 +258,20 @@ def fit(model, part, evt, mask, weights, initial, flags, verbose=True):
     optimizer = tf.keras.optimizers.Adam(schedule, beta_2=0.9)
 
     for step in range(flags.steps):
-        nll, grad = nll_and_gradient(model, part, evt, mask, weights, theta, flags.batch_size)
+        nll, grad = nll_and_gradient(model, enc, evt, weights, theta.numpy(), flags.batch_size)
         if verbose and (step % 10 == 0 or step == flags.steps - 1):
-            log(f"step {step:4d}  NLL = {float(nll):.4f}  theta = {theta.numpy()}  grad = {grad.numpy()}")
-        optimizer.apply_gradients([(grad, theta)])
-    return theta.numpy(), grad.numpy()
+            log(f"step {step:4d}  NLL = {nll:.4f}  theta = {theta.numpy()}  grad = {grad}")
+        optimizer.apply_gradients([(tf.constant(grad, dtype=tf.float32), theta)])
+    return theta.numpy(), grad
 
 
-def bootstrap(model, part, evt, mask, weights, initial, flags):
+def bootstrap(model, enc, evt, weights, initial, flags):
     """Refit with each event weight multiplied by Poisson(1); returns the (n_bootstrap, n_par) fits."""
     rng = np.random.default_rng(flags.bootstrap_seed)
     fits = []
     for b in range(flags.n_bootstrap):
         w_b = weights * rng.poisson(1.0, len(weights)).astype(np.float32)
-        theta, _ = fit(model, part, evt, mask, w_b, initial, flags, verbose=False)
+        theta, _ = fit(model, enc, evt, w_b, initial, flags, verbose=False)
         log(f"bootstrap {b + 1}/{flags.n_bootstrap}: theta = {theta}")
         fits.append(theta)
     return np.array(fits)
@@ -331,9 +359,11 @@ def main():
         parser.error("give --data_file, or --closure / --norm_check")
 
     hvd.init()
+    # One GPU per rank, as in train.py.
     gpus = tf.config.experimental.list_physical_devices("GPU")
     for gpu in gpus:
         tf.config.experimental.set_memory_growth(gpu, True)
+    tf.config.experimental.set_visible_devices(gpus[hvd.local_rank()], "GPU")
     # TF32 (on by default on A100) rounds matmul inputs to a 10-bit mantissa,
     # which quantizes theta to ~1e-4 and makes the NLL a staircase in theta.
     tf.config.experimental.enable_tensor_float_32_execution(False)
@@ -349,6 +379,8 @@ def main():
         log(f"Closure test over {len(entries)} samples: {[e['path'] for e in entries]}")
     else:
         entries = [utils.GetManifestEntry(manifest, flags.data_file)]
+    # Each rank fits every hvd.size()-th sample.
+    entries = entries[hvd.rank()::hvd.size()]
 
     # Start from the reference values, or 1 for parameters the reference lacks.
     initial = [reference_values.get(p, 1.0) for p in param_names]
@@ -366,19 +398,20 @@ def main():
             file_params=[truth],  # placeholder columns, overwritten by theta in insert_theta
         )
         part, evt, mask = data.gen
+        enc = encode(model, part, mask, flags.batch_size)
         log(f"Fitting {entry['path']} ({len(part)} events) from {dict(zip(param_names, initial))}")
 
-        theta, grad = fit(model, part, evt, mask, data.weight, initial, flags)
+        theta, grad = fit(model, enc, evt, data.weight, initial, flags)
         best_fit = dict(zip(param_names, theta.tolist()))
         result = {}
         if flags.bootstrap:
             # Bootstrap replicas start from the nominal best fit.
-            fits = bootstrap(model, part, evt, mask, data.weight, theta, flags)
+            fits = bootstrap(model, enc, evt, data.weight, theta, flags)
             sigma = fits.std(axis=0, ddof=1)
             cov = np.atleast_2d(np.cov(fits.T))
             result["bootstrap_fits"] = fits.tolist()
         else:
-            sigma, cov = uncertainties(model, part, evt, mask, data.weight, theta, flags.batch_size)
+            sigma, cov = uncertainties(model, enc, evt, data.weight, theta, flags.batch_size)
         log(f"Best-fit parameters: {best_fit}")
         log(f"Uncertainties:       {dict(zip(param_names, sigma.tolist()))}")
         log(f"Truth:               { {p: truth[p] for p in param_names} }")
@@ -392,7 +425,11 @@ def main():
             **result,
         })
 
-    if flags.closure:
+    # Collect every rank's results, back in parameter order.
+    results = sum(hvd_tf.allgather_object(results), [])
+    results.sort(key=lambda r: [r["truth"][p] for p in param_names])
+
+    if flags.closure and hvd.rank() == 0:
         os.makedirs(flags.plot_dir, exist_ok=True)
         results_path = os.path.join(flags.plot_dir, "closure_results.json")
         with open(results_path, "w") as f:
