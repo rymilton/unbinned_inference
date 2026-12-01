@@ -86,20 +86,3 @@ def plot_closure(results, param_names, plot_dir):
         plt.close(fig)
         paths.append(path)
     return paths
-
-
-def plot_norm_check(grid, log_z, training_points, name, plot_dir):
-    """log Z versus one parameter, with the training points marked. Returns the saved path."""
-    fig, ax = plt.subplots(figsize=(9, 6))
-    ax.axhline(0.0, color="gray", ls="--", lw=1.5, label="Perfect classifier")
-    ax.plot(grid, log_z, marker="o", ms=5, color="#1f77b4", lw=1.5, label=r"$\log Z$")
-    for v in training_points:
-        ax.axvline(v, color="gray", ls=":", lw=1, alpha=0.6)
-    ax.set_xlabel(PARAM_LABELS.get(name, name), fontsize=20)
-    ax.set_ylabel(r"$\log Z = \log \langle e^{s} \rangle_{\mathrm{ref}}$", fontsize=18)
-    ax.legend(fontsize=14)
-    ax.grid(alpha=0.3)
-    path = os.path.join(plot_dir, f"norm_check_{name}.png")
-    fig.savefig(path, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    return path

@@ -123,21 +123,6 @@ def batch_logits(model, enc_b, evt_b, theta):
     return head_logits(model, enc_b, evt_b, theta)
 
 
-def log_normalization(model, enc, evt, weights, theta, batch_size):
-    """log Z(theta): log of the weighted mean of exp(s) over reference events.
-
-    A perfect classifier gives Z = 1 (log Z = 0) at every theta. If log Z
-    varies with theta, the fit is pulled toward theta values where it is
-    higher, by roughly W * (d log Z / d theta) / curvature.
-    """
-    total = 0.0
-    for start in range(0, len(enc), batch_size):
-        s = slice(start, start + batch_size)
-        logits = batch_logits(model, enc[s], evt[s], theta).numpy().astype(np.float64)
-        total += np.sum(weights[s] * np.exp(logits))
-    return np.log(total / np.sum(weights))
-
-
 def fit(model, enc, evt, weights, initial, flags, verbose=True):
     """Minimize the NLL with Adam from `initial`. Returns (theta, last gradient)."""
     theta = tf.Variable(initial, dtype=tf.float32)

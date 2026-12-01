@@ -31,10 +31,6 @@ Usage:
     # Closure test with a likelihood scan instead: best fit at the scan minimum,
     # errors where -2 Delta lnL = 1, and one likelihood-curve plot per sample
     python infer_parameters.py --closure --parameters alpha_s --nmax 50000 --scan
-
-    # Normalization check: log Z(theta) = log <exp(s)>_ref over the training
-    # range; a perfect classifier gives 0 everywhere
-    python infer_parameters.py --norm_check --parameters alpha_s --nmax 100000 --plot_dir ./plots_norm
 """
 
 import argparse
@@ -44,7 +40,7 @@ import os
 import numpy as np
 
 # Plotting (matplotlib), scipy and dataloader must load before TensorFlow (see CLAUDE.md).
-from inference_plots import plot_closure, plot_likelihood, plot_norm_check
+from inference_plots import plot_closure, plot_likelihood
 import scipy.special  # noqa: F401
 from dataloader import Dataset
 import utils
@@ -52,7 +48,7 @@ import utils
 import tensorflow as tf
 import horovod.tensorflow.keras as hvd
 import horovod.tensorflow as hvd_tf  # for allgather_object, which the keras module lacks
-from likelihood import bootstrap, encode, fit, load_model, log, log_normalization, scan, uncertainties
+from likelihood import bootstrap, encode, fit, load_model, log, scan, uncertainties
 
 
 def closure_entries(manifest, param_names):
@@ -66,56 +62,6 @@ def closure_entries(manifest, param_names):
         if not e.get("is_reference", False) and set(e["parameters"]) == set(param_names)
     ]
     return sorted(entries, key=lambda e: [e["parameters"][p] for p in param_names])
-
-
-def norm_check(model, manifest, param_names, reference_values, flags):
-    """Scan log Z(theta) over the training range, one parameter at a time."""
-    entry = utils.GetManifestEntry(manifest, flags.norm_file) if flags.norm_file \
-        else utils.GetReferenceFile(manifest)
-    data = Dataset(
-        [entry["path"]],
-        flags.data_folder,
-        nmax=flags.nmax,
-        split="test",
-        param_names=param_names,
-        file_params=[entry["parameters"]],  # placeholder columns, overwritten by theta
-    )
-    part, evt, mask = data.gen
-    enc = encode(model, part, mask, flags.batch_size)
-    log(f"Normalization check on {entry['path']} ({len(part)} events)")
-
-    training_points = closure_entries(manifest, param_names)
-    results = {"norm_file": entry["path"], "scans": {}}
-    for i, name in enumerate(param_names):
-        values = [e["parameters"][name] for e in training_points]
-        grid = np.linspace(min(values), max(values), flags.norm_points)
-        log_z = []
-        for value in grid:
-            # Scan this parameter; hold the others at the reference values.
-            theta = [reference_values.get(p, 1.0) for p in param_names]
-            theta[i] = value
-            log_z.append(log_normalization(
-                model, enc, evt, data.weight, tf.constant(theta, dtype=tf.float32), flags.batch_size))
-            log(f"{name} = {value:.4f}  log Z = {log_z[-1]:+.6f}")
-        log_z = np.array(log_z)
-
-        # Slope at each training point, for comparison with the closure offsets.
-        slope = np.interp(values, grid, np.gradient(log_z, grid))
-        for v, sl in zip(values, slope):
-            log(f"  d log Z / d {name} at {v:.4f}: {sl:+.4f}")
-        results["scans"][name] = {
-            "grid": grid.tolist(), "log_z": log_z.tolist(),
-            "training_points": values, "slope_at_training_points": slope.tolist(),
-        }
-
-        os.makedirs(flags.plot_dir, exist_ok=True)
-        path = plot_norm_check(grid, log_z, values, name, flags.plot_dir)
-        log(f"Saved: {path}")
-
-    results_path = os.path.join(flags.plot_dir, "norm_check.json")
-    with open(results_path, "w") as f:
-        json.dump(results, f, indent=2)
-    log(f"Saved: {results_path}")
 
 
 def main():
@@ -137,11 +83,6 @@ def main():
     parser.add_argument("--steps", type=int, default=200, help="Number of Adam steps")
     parser.add_argument("--lr", type=float, default=1e-3,
                         help="Initial Adam learning rate (cosine-decayed to 0 over --steps)")
-    parser.add_argument("--norm_check", action="store_true",
-                        help="Scan log Z(theta) on reference events instead of fitting")
-    parser.add_argument("--norm_file", default=None,
-                        help="Sample for --norm_check (default: the manifest reference)")
-    parser.add_argument("--norm_points", type=int, default=37, help="Grid points for --norm_check")
     parser.add_argument("--bootstrap", action="store_true",
                         help="Uncertainties from Poisson-bootstrap refits instead of the Hessian")
     parser.add_argument("--n_bootstrap", type=int, default=100, help="Number of bootstrap replicas")
@@ -155,8 +96,8 @@ def main():
     parser.add_argument("--plot_dir", default="./plots_closure",
                         help="Output directory for results, closure and likelihood plots")
     flags = parser.parse_args()
-    if not (flags.closure or flags.norm_check) and flags.data_file is None:
-        parser.error("give --data_file, or --closure / --norm_check")
+    if not flags.closure and flags.data_file is None:
+        parser.error("give --data_file or --closure")
 
     hvd.init()
     # One GPU per rank, as in train.py.
@@ -171,9 +112,6 @@ def main():
     param_names = flags.parameters
     manifest = utils.LoadManifest("dataset_manifest.yaml")
     reference_values = utils.GetReferenceFile(manifest)["parameters"]
-    if flags.norm_check:
-        norm_check(load_model(flags), manifest, param_names, reference_values, flags)
-        return
     if flags.closure:
         entries = closure_entries(manifest, param_names)
         log(f"Closure test over {len(entries)} samples: {[e['path'] for e in entries]}")
